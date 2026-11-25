@@ -27,6 +27,7 @@ pub struct CraftUpdate {
     pub public: bool,
     pub progress: i32,
     pub last_seen: Timestamp,
+    pub building_desc_id: i32,
 }
 
 #[derive(SpacetimeType)]
@@ -230,6 +231,7 @@ fn upsert_craft_rows(ctx: &ReducerContext, rows: Vec<CraftUpdate>) {
             // Prism only upserts crafts whose upstream row exists, so an
             // upsert always means the craft is live again.
             status: CraftStatus::Active,
+            building_desc_id: row.building_desc_id,
         });
         let last_active = match ctx.db.craft_progress().entity_id().find(row.entity_id) {
             Some(existing) => existing.last_seen,

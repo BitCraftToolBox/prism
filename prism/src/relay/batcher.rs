@@ -203,6 +203,7 @@ fn to_craft_update(r: &CraftUpdateRow) -> CraftUpdate {
         public: r.public,
         progress: r.progress,
         last_seen: Timestamp::from_micros_since_unix_epoch(r.last_seen_micros),
+        building_desc_id: r.building_desc_id,
     }
 }
 fn to_craft_expiry(r: &CraftExpiryRow) -> CraftExpiry {

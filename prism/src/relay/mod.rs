@@ -318,6 +318,7 @@ pub struct CraftUpdateRow {
     pub public: bool,
     pub progress: i32,
     pub last_seen_micros: i64,
+    pub building_desc_id: i32,
 }
 
 /// Why a craft's upstream row went away. Maps onto the `Claimed`/`Removed`

@@ -649,6 +649,11 @@ impl RegionJoinState {
                 public: self.public_craft_ids.contains(&craft.entity_id),
                 progress: craft.progress,
                 last_seen_micros: timestamp_micros,
+                building_desc_id: self
+                    .building_desc_ids
+                    .get(&craft.building_entity_id)
+                    .copied()
+                    .unwrap_or(0),
             })
             .collect()
     }

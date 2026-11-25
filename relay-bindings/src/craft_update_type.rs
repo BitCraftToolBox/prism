@@ -18,6 +18,7 @@ pub struct CraftUpdate {
     pub public: bool,
     pub progress: i32,
     pub last_seen: __sdk::Timestamp,
+    pub building_desc_id: i32,
 }
 
 impl __sdk::InModule for CraftUpdate {

@@ -19,6 +19,7 @@ pub struct CraftMeta {
     pub region_id: u8,
     pub public: bool,
     pub status: CraftStatus,
+    pub building_desc_id: i32,
 }
 
 impl __sdk::InModule for CraftMeta {
@@ -39,6 +40,7 @@ pub struct CraftMetaCols {
     pub region_id: __sdk::__query_builder::Col<CraftMeta, u8>,
     pub public: __sdk::__query_builder::Col<CraftMeta, bool>,
     pub status: __sdk::__query_builder::Col<CraftMeta, CraftStatus>,
+    pub building_desc_id: __sdk::__query_builder::Col<CraftMeta, i32>,
 }
 
 impl __sdk::__query_builder::HasCols for CraftMeta {
@@ -55,6 +57,7 @@ impl __sdk::__query_builder::HasCols for CraftMeta {
             region_id: __sdk::__query_builder::Col::new(table_name, "region_id"),
             public: __sdk::__query_builder::Col::new(table_name, "public"),
             status: __sdk::__query_builder::Col::new(table_name, "status"),
+            building_desc_id: __sdk::__query_builder::Col::new(table_name, "building_desc_id"),
         }
     }
 }

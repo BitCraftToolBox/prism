@@ -37,6 +37,9 @@ pub struct CraftMeta {
     pub public: bool,
     #[default(CraftStatus::Active)]
     pub status: CraftStatus,
+    /// `building_state.building_description_id` of `building_entity_id`; 0 if unknown.
+    #[default(0)]
+    pub building_desc_id: i32,
 }
 
 #[table(accessor = craft_progress, public)]

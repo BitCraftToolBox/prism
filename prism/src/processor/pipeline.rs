@@ -1143,6 +1143,11 @@ fn emit_deltas(
                 public,
                 progress: e.row.progress,
                 last_seen_micros: update_timestamp_micros,
+                building_desc_id: region
+                    .building_desc_ids
+                    .get(&e.row.building_entity_id)
+                    .copied()
+                    .unwrap_or(0),
             });
         }
     }
