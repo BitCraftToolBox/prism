@@ -1,16 +1,85 @@
 //! Pipeline definitions — named bundles of upstream subscription queries.
 //!
-//! Each pipeline is subscribed sequentially via [`QueueSub`] (smaller
+//! Each pipeline is subscribed sequentially via [`subscribe_all`] (smaller
 //! subscriptions are empirically more reliable than one giant one). Pipelines
 //! are intentionally non-overlapping: when a future feature needs data that
 //! some existing pipeline already subscribes to, it should consume the
 //! existing pipeline's updates rather than declare its own subscription.
 
-use std::sync::Arc;
+use std::time::Duration;
 
-use log::{error, info};
+use log::info;
+use tokio::sync::{mpsc::unbounded_channel, oneshot};
+use upstream_bindings::region::WorldRegionState;
 use upstream_bindings::region::{DbConnection, ErrorContext, SubscriptionEventContext};
-use upstream_bindings::sdk::{DbContext, Error as SdkError};
+use upstream_bindings::sdk::{DbContext as _, Error as SdkError};
+
+/// How long to wait for the `world_region_state` row before giving up (and
+/// letting the connection reconnect).
+const BOUNDS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pause between rows of chunk subscriptions, to give the server time to catch up.
+const ROW_DELAY: Duration = Duration::from_millis(500);
+/// Overworld dimension id (the only one prism relays).
+const OVERWORLD: u32 = 1;
+
+/// Chunk-grid bounds of one region, from its `world_region_state` row. Chunk
+/// coordinates are in `[min, max)` on each axis.
+#[derive(Debug, Clone, Copy)]
+pub struct RegionBounds {
+    pub min_x: u32,
+    pub min_z: u32,
+    pub max_x: u32,
+    pub max_z: u32,
+}
+
+impl RegionBounds {
+    /// Mirrors the server's bounds calculation (`surrounding_and_including`):
+    /// the global module (`region_index == 0`) spans every region.
+    pub fn from_row(r: &WorldRegionState) -> Self {
+        let mul = if r.region_index == 0 {
+            r.region_count_sqrt as u32
+        } else {
+            1
+        };
+        let min_x = r.region_min_chunk_x as u32;
+        let min_z = r.region_min_chunk_z as u32;
+        Self {
+            min_x,
+            min_z,
+            max_x: min_x + r.region_width_chunks as u32 * mul,
+            max_z: min_z + r.region_height_chunks as u32 * mul,
+        }
+    }
+
+    /// Number of chunk subscriptions the Resources pipeline will open.
+    pub fn chunk_count(&self) -> usize {
+        (self.max_x.saturating_sub(self.min_x) as usize)
+            * (self.max_z.saturating_sub(self.min_z) as usize)
+    }
+}
+
+/// Server-side `ChunkCoordinates::chunk_index` (BitCraftServer
+/// `game/coordinates/chunk_coordinates.rs`).
+fn chunk_index(x: u32, z: u32, dimension: u32) -> u64 {
+    if dimension == 0 {
+        return 0;
+    }
+    (dimension as u64 - 1) * 1_000_000 + z as u64 * 1000 + x as u64 + 1
+}
+
+/// Per-chunk resource queries: the `resource_state` join plus every `location_state` row in the chunk.
+fn resource_chunk_queries(chunk_index: u64) -> Vec<String> {
+    vec![
+        format!(
+            "SELECT res.* FROM resource_state res \
+             JOIN location_state loc ON res.entity_id = loc.entity_id \
+             WHERE loc.chunk_index = {chunk_index};"
+        ),
+        // All locations in the chunk; joined against the resource rows locally
+        // (see `update_join_maps`), as the server-side join is too slow.
+        format!("SELECT * FROM location_state WHERE chunk_index = {chunk_index};"),
+    ]
+}
 
 use crate::config::PipelinesConfig;
 
@@ -19,12 +88,17 @@ use crate::config::PipelinesConfig;
 pub enum Pipeline {
     /// `resource_state` + `location_state` join. Feeds the relay
     /// `resource_location` table (dim == 1).
+    ///
+    /// Upstream no longer allows one big join, so this pipeline first
+    /// subscribes `world_region_state` (to learn the region's chunk bounds),
+    /// then subscribes the join once per overworld chunk index. Chunks are
+    /// subscribed one "row" (fixed chunk X) at a time, all Z in a row in
+    /// parallel. See [`subscribe_all`].
     Resources,
-    /// `growth_state` - not joined on prism. Feeds the relay
-    /// `growth_timer` table, joined module-side to resources.
-    /// Also subscribes `resource_desc` (resource_id → tag map) to drive the
-    /// targeted `resource_growth_timer` subscriptions (see
-    /// [`crate::config::PipelinesConfig::growth_resource_tags`]).
+    /// `resource_desc` (resource_id → tag map), which drives the targeted
+    /// per-resource `resource_growth_timer` subscriptions (see
+    /// [`crate::config::PipelinesConfig::growth_resource_tags`]) that feed the
+    /// relay `growth_timer` table.
     GrowthTimers,
     /// `enemy_state` + `mobile_entity_state` join. Feeds the relay
     /// `enemy_location` table (dim == 1).
@@ -73,22 +147,11 @@ pub enum Pipeline {
 impl Pipeline {
     fn queries(self) -> Vec<String> {
         match self {
-            Pipeline::Resources => vec![
-                "SELECT res.* FROM resource_state res \
-                 JOIN location_state loc ON res.entity_id = loc.entity_id;"
-                    .into(),
-                "SELECT loc.* FROM location_state loc \
-                 JOIN resource_state res ON loc.entity_id = res.entity_id;"
-                    .into(),
-            ],
-            Pipeline::GrowthTimers => vec![
-                // filter out growth from placeable entities
-                "SELECT gs.* FROM growth_state gs \
-                 JOIN resource_state res ON gs.entity_id = res.entity_id;"
-                    .into(),
-                // resource_id → tag map for targeted resource_growth_timer subs
-                "SELECT * FROM resource_desc;".into(),
-            ],
+            // Bootstrap only; the per-chunk queries are issued by
+            // `subscribe_all` once the bounds are known.
+            Pipeline::Resources => vec!["SELECT * FROM world_region_state;".into()],
+            // resource_id → tag map for targeted resource_growth_timer subs
+            Pipeline::GrowthTimers => vec!["SELECT * FROM resource_desc;".into()],
             Pipeline::Enemies => vec![
                 "SELECT * FROM enemy_state;".into(),
                 "SELECT * FROM mobile_entity_state;".into(),
@@ -171,104 +234,94 @@ pub fn enabled_pipelines(cfg: &PipelinesConfig) -> Vec<Pipeline> {
     out
 }
 
-/// Sequentially subscribe to each pipeline's queries on the given connection,
-/// invoking `on_all_applied` exactly once after the *last* subscription is
-/// applied. On any subscription error the connection is disconnected.
+/// Sequentially subscribe to each pipeline's queries on the given connection.
+/// Must be polled concurrently with the connection's message loop
+/// (`DbConnection::run_async`), which is what delivers the applied callbacks.
+///
+/// `bounds_rx` yields the region's [`RegionBounds`] once the connection's
+/// drain task sees the `world_region_state` row; it is required for (and only
+/// used by) the Resources pipeline.
 ///
 /// `region` is used only for log messages.
-pub fn queue_subscribe<F>(
+pub async fn subscribe_all(
     ctx: &DbConnection,
     region: &str,
     pipelines: Vec<Pipeline>,
-    on_all_applied: F,
-) where
-    F: FnOnce() + Send + 'static,
-{
-    let state = Arc::new(SubState {
-        region: region.to_string(),
-        pipelines,
-        on_all_applied: std::sync::Mutex::new(Some(Box::new(on_all_applied))),
-    });
-    advance(ctx, state, 0);
-}
+    mut bounds_rx: Option<oneshot::Receiver<RegionBounds>>,
+) -> Result<(), SdkError> {
+    let total = pipelines.len();
+    for (idx, pipeline) in pipelines.into_iter().enumerate() {
+        info!(
+            "[{region}] [{}/{total}] subscribing pipeline {pipeline:?}",
+            idx + 1
+        );
+        subscribe_batch(ctx, vec![pipeline.queries()]).await?;
 
-struct SubState {
-    region: String,
-    pipelines: Vec<Pipeline>,
-    on_all_applied: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-fn advance(ctx: &DbConnection, state: Arc<SubState>, idx: usize) {
-    if idx >= state.pipelines.len() {
-        if let Some(cb) = state.on_all_applied.lock().unwrap().take() {
-            cb();
-        }
-        return;
-    }
-    let pipeline = state.pipelines[idx];
-    let queries = pipeline.queries();
-    info!(
-        "[{}] [{}/{}] subscribing pipeline {:?}",
-        state.region,
-        idx + 1,
-        state.pipelines.len(),
-        pipeline
-    );
-
-    let state_for_applied = state.clone();
-    let state_for_error = state.clone();
-
-    ctx.subscription_builder()
-        .on_error(move |ectx: &ErrorContext, e: SdkError| {
-            error!(
-                "[{}] subscription error in pipeline {:?}: {:?}",
-                state_for_error.region, state_for_error.pipelines[idx], e
+        if pipeline == Pipeline::Resources {
+            let Some(rx) = bounds_rx.take() else { continue };
+            let bounds = match tokio::time::timeout(BOUNDS_TIMEOUT, rx).await {
+                Ok(Ok(b)) => b,
+                _ => {
+                    log::error!(
+                        "[{region}] no world_region_state received; cannot subscribe resources"
+                    );
+                    return Err(SdkError::Disconnected);
+                }
+            };
+            info!(
+                "[{region}] subscribing resources for chunks x {}..{}, z {}..{} ({} chunks)",
+                bounds.min_x,
+                bounds.max_x,
+                bounds.min_z,
+                bounds.max_z,
+                bounds.chunk_count()
             );
-            let _ = ectx.disconnect();
-        })
-        .on_applied(move |sub_ctx: &SubscriptionEventContext| {
-            advance_ctx(sub_ctx, state_for_applied.clone(), idx + 1);
-        })
-        .subscribe(queries);
+            let started = std::time::Instant::now();
+            let rows = bounds.max_x.saturating_sub(bounds.min_x);
+            for x in bounds.min_x..bounds.max_x {
+                // One row of chunks in parallel; wait for it before the next.
+                let row_start = std::time::Instant::now();
+                let row = (bounds.min_z..bounds.max_z)
+                    .map(|z| resource_chunk_queries(chunk_index(x, z, OVERWORLD)))
+                    .collect();
+                subscribe_batch(ctx, row).await?;
+                // Let the server catch up before the next row.
+                tokio::time::sleep(ROW_DELAY).await;
+                let done = x - bounds.min_x + 1;
+                let row_elapsed = row_start.elapsed();
+                if done % 5 == 0 || done == rows || row_elapsed > Duration::from_secs(5) {
+                    info!(
+                        "[{region}] resources: row {done}/{rows} applied (last row {:.1?}, total {:.1?})",
+                        row_elapsed,
+                        started.elapsed()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-fn advance_ctx<C>(ctx: &C, state: Arc<SubState>, idx: usize)
-where
-    C: DbContext<
-            DbView = <DbConnection as DbContext>::DbView,
-            Reducers = <DbConnection as DbContext>::Reducers,
-            SubscriptionBuilder = <DbConnection as DbContext>::SubscriptionBuilder,
-        >,
-{
-    if idx >= state.pipelines.len() {
-        if let Some(cb) = state.on_all_applied.lock().unwrap().take() {
-            cb();
-        }
-        return;
+/// Issue one subscription per query set and wait until all are applied.
+/// Any subscription error aborts with that error.
+async fn subscribe_batch(ctx: &DbConnection, batch: Vec<Vec<String>>) -> Result<(), SdkError> {
+    let n = batch.len();
+    let (tx, mut rx) = unbounded_channel::<Result<(), SdkError>>();
+    for queries in batch {
+        let tx_err = tx.clone();
+        let tx_ok = tx.clone();
+        ctx.subscription_builder()
+            .on_error(move |_: &ErrorContext, e: SdkError| {
+                let _ = tx_err.send(Err(e));
+            })
+            .on_applied(move |_: &SubscriptionEventContext| {
+                let _ = tx_ok.send(Ok(()));
+            })
+            .subscribe(queries);
     }
-    let pipeline = state.pipelines[idx];
-    let queries = pipeline.queries();
-    info!(
-        "[{}] [{}/{}] subscribing pipeline {:?}",
-        state.region,
-        idx + 1,
-        state.pipelines.len(),
-        pipeline
-    );
-
-    let state_for_applied = state.clone();
-    let state_for_error = state.clone();
-
-    ctx.subscription_builder()
-        .on_error(move |ectx: &ErrorContext, e: SdkError| {
-            error!(
-                "[{}] subscription error in pipeline {:?}: {:?}",
-                state_for_error.region, state_for_error.pipelines[idx], e
-            );
-            let _ = ectx.disconnect();
-        })
-        .on_applied(move |sub_ctx: &SubscriptionEventContext| {
-            advance_ctx(sub_ctx, state_for_applied.clone(), idx + 1);
-        })
-        .subscribe(queries);
+    for _ in 0..n {
+        // `tx` is still alive here, so `recv` only returns on a message.
+        rx.recv().await.expect("sender held by this function")?;
+    }
+    Ok(())
 }

@@ -11,7 +11,7 @@ use chrono::Utc;
 use cron::Schedule;
 use log::{debug, error, info, warn};
 use metrics::{counter, gauge};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use upstream_bindings::ext::ctx::RunUntil;
 use upstream_bindings::region::{DbConnection, DbUpdate, Reducer};
@@ -20,7 +20,7 @@ use upstream_bindings::region::{DbConnection, DbUpdate, Reducer};
 // `region::SubscriptionHandle` type.
 use upstream_bindings::sdk::{DbContext, Event, SubscriptionHandle as _};
 
-use super::subscription::{enabled_pipelines, queue_subscribe};
+use super::subscription::{Pipeline, RegionBounds, enabled_pipelines, subscribe_all};
 use super::{Phase, RegionUpdate};
 use crate::config::{Config, DumpScheduleConfig, RegionConfig};
 use crate::dumper::table_extract::SupportedTable;
@@ -110,17 +110,35 @@ pub async fn run_region(
         let drain_tx = proc_tx.clone();
         let drain_region = region.id;
         let region_label = region.name.clone();
-        let pipeline_count = pipelines.len();
+        // Expected number of `SubscribeApplied` events. Starts at one per
+        // pipeline; the Resources pipeline additionally opens one subscription
+        // per chunk, a count only known once its bootstrap `world_region_state`
+        // row arrives (in the same message as that subscription's own applied
+        // event, so it is accounted for before the live check below).
+        let mut expected_applied = pipelines.len();
+        let (bounds_tx, bounds_rx) = oneshot::channel::<RegionBounds>();
+        let mut bounds_tx = pipelines
+            .contains(&Pipeline::Resources)
+            .then_some(bounds_tx);
+        let bounds_rx = bounds_tx.is_some().then_some(bounds_rx);
         let drain = tokio::spawn(async move {
             let label = region_label.as_str().to_owned();
             let mut applied_count = 0usize;
             let mut is_live = false;
             while let Some(update) = cache_rx.recv().await {
                 counter!("prism_upstream_messages_total", "region" => label.clone()).increment(1);
+                if bounds_tx.is_some() {
+                    if let Some(e) = update.0.world_region_state.inserts.first() {
+                        let bounds = RegionBounds::from_row(&e.row);
+                        expected_applied += bounds.chunk_count();
+                        if let Some(tx) = bounds_tx.take() {
+                            let _ = tx.send(bounds);
+                        }
+                    }
+                }
                 if !is_live && matches!(update.1, Event::SubscribeApplied) {
                     applied_count += 1;
-                    // TODO this may eventually need to account for chunk-index-based subscriptions
-                    if applied_count >= pipeline_count {
+                    if applied_count >= expected_applied {
                         is_live = true;
                     }
                 }
@@ -133,7 +151,6 @@ pub async fn run_region(
             }
         });
 
-        let pipelines_for_connect = pipelines.clone();
         let region_name_for_log = region.name.clone();
         let region_name_for_disconnect = region.name.clone();
         let connected_this_attempt = Arc::new(AtomicBool::new(false));
@@ -148,27 +165,11 @@ pub async fn run_region(
         }
         let built = builder
             .with_channel_and_event(cache_tx.clone())
-            .on_connect(move |ctx, _id, _tok| {
+            .on_connect(move |_ctx, _id, _tok| {
                 connected_flag.store(true, Ordering::Relaxed);
                 info!(
                     "[{}] connected; starting subscriptions",
                     region_name_for_log
-                );
-                let region_name = region_name_for_log.clone();
-                let region_label_for_live = region_name_for_log.clone();
-                let connect_start = std::time::Instant::now();
-                queue_subscribe(
-                    ctx,
-                    &region_name_for_log,
-                    pipelines_for_connect.clone(),
-                    move || {
-                        info!("[{}] all pipelines live", region_name);
-                        gauge!(
-                            "prism_initial_sync_last_duration_seconds",
-                            "region" => region_label_for_live.clone()
-                        )
-                        .set(connect_start.elapsed().as_secs_f64());
-                    },
                 );
             })
             .on_disconnect(move |_ectx, err| match err {
@@ -187,7 +188,15 @@ pub async fn run_region(
                     let _ = drain.await;
                     return Ok(());
                 };
-                if let Err(e) = run_connection(&con, signal, &mut growth_sub_rx, &region.name).await
+                if let Err(e) = run_connection(
+                    &con,
+                    signal,
+                    &mut growth_sub_rx,
+                    &region.name,
+                    pipelines.clone(),
+                    bounds_rx,
+                )
+                .await
                 {
                     error!("[{}] connection ended with error: {:?}", region.name, e);
                 }
@@ -246,10 +255,18 @@ async fn run_connection(
     signal: tokio::sync::oneshot::Receiver<()>,
     growth_sub_rx: &mut UnboundedReceiver<Vec<u64>>,
     region: &str,
+    pipelines: Vec<Pipeline>,
+    bounds_rx: Option<oneshot::Receiver<RegionBounds>>,
 ) -> upstream_bindings::sdk::Result<()> {
     let exec = con.run_async();
     tokio::pin!(exec);
     tokio::pin!(signal);
+    // Initial subscriptions run as a branch of this loop so the message loop
+    // (`exec`) keeps being driven while we await their applied callbacks.
+    let connect_start = std::time::Instant::now();
+    let subscribing = subscribe_all(con, region, pipelines, bounds_rx);
+    tokio::pin!(subscribing);
+    let mut subscribed = false;
     // Cleared once the processor drops its sender so we stop polling a
     // permanently-ready `recv()` (which would otherwise busy-loop).
     let mut sub_open = true;
@@ -261,6 +278,23 @@ async fn run_connection(
                 return (&mut exec).await;
             }
             v = &mut exec => return v,
+            res = &mut subscribing, if !subscribed => {
+                subscribed = true;
+                match res {
+                    Ok(()) => {
+                        info!("[{region}] all pipelines live");
+                        gauge!(
+                            "prism_initial_sync_last_duration_seconds",
+                            "region" => region.to_string()
+                        )
+                        .set(connect_start.elapsed().as_secs_f64());
+                    }
+                    Err(e) => {
+                        error!("[{region}] subscription error: {:?}", e);
+                        let _ = con.disconnect();
+                    }
+                }
+            }
             maybe = growth_sub_rx.recv(), if sub_open => {
                 match maybe {
                     Some(entity_ids) => subscribe_growth_timers(con, region, entity_ids),

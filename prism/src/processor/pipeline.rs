@@ -86,12 +86,23 @@ pub async fn handle(
             });
         }
         if pipelines.growth_timers {
-            let growth = region.snapshot_growth_timers(region_id);
-            counts.push(format!("growth_timers={}", growth.len()));
+            // Clear stale timers for the region. The timers themselves are not
+            // part of the snapshot: they arrive afterwards as live inserts from
+            // the targeted `resource_growth_timer` subscriptions requested here
+            // for every tagged resource gathered during sync (mirroring the
+            // live-spawn path in emit_deltas). Must run before
+            // clear_live_caches drops resource_kind.
             relay_msgs.push(RelayMsg::ReplaceGrowthTimers {
                 region_id,
-                rows: growth,
+                rows: Vec::new(),
             });
+            let requested = request_tagged_growth_timers(
+                region_id,
+                region.resource_kind.iter().map(|(&eid, &rid)| (eid, rid)),
+                region,
+                sinks,
+            );
+            counts.push(format!("growth_timer_subs={requested}"));
         }
         if pipelines.enemies {
             let enemy = region.snapshot_enemies(region_id);
@@ -224,16 +235,6 @@ pub async fn handle(
         // We still skip initial player-location samples because initial
         // subscription rows can be stale (e.g. offline player locations).
         // Craft/recipe state is mirrored above from the initial snapshot.
-
-        // Resources gathered during sync also get growth-timer subs, mirroring
-        // the live-spawn path in emit_deltas. Must run before clear_live_caches
-        // drops resource_kind.
-        request_tagged_growth_timers(
-            region_id,
-            region.resource_kind.iter().map(|(&eid, &rid)| (eid, rid)),
-            region,
-            sinks,
-        );
 
         // The snapshot is done; all sync-phase caches are no longer needed.
         // clear_live_caches seeds player_entity_ids and drops the rest.
@@ -492,16 +493,6 @@ fn update_join_maps(region_id: u8, region: &mut super::join::RegionJoinState, up
         for e in &update.location_state.deletes {
             region.last_location.remove(&e.row.entity_id);
         }
-        for e in &update.location_state.inserts {
-            region.last_location.insert(
-                e.row.entity_id,
-                EntityLocation {
-                    x: e.row.x,
-                    z: e.row.z,
-                    dimension: e.row.dimension,
-                },
-            );
-        }
         for e in &update.resource_state.inserts {
             region
                 .resource_kind
@@ -509,7 +500,7 @@ fn update_join_maps(region_id: u8, region: &mut super::join::RegionJoinState, up
         }
 
         // Herds: herd_state for kind (ai params id + crumb-trail linkage),
-        // location_state (above) for coordinates — herds are static spawners
+        // location_state (below) for coordinates — herds are static spawners
         // rather than mobile entities.
         for e in &update.herd_state.deletes {
             region.herd_kind.remove(&e.row.entity_id);
@@ -524,11 +515,23 @@ fn update_join_maps(region_id: u8, region: &mut super::join::RegionJoinState, up
             );
         }
 
-        for e in &update.growth_state.inserts {
-            region.growth_timers.insert(
-                e.row.entity_id,
-                e.row.end_timestamp.to_micros_since_unix_epoch(),
-            );
+        // The resources pipeline subscribes *all* location_state rows of a
+        // chunk (a server-side join was too slow), so the join happens here:
+        // keep only locations of entities we know to be resources or herds.
+        // The matching resource_state/herd_state rows arrive in the same update
+        // (one subscription, one message) and were recorded just above.
+        for e in &update.location_state.inserts {
+            let eid = e.row.entity_id;
+            if region.resource_kind.contains_key(&eid) || region.herd_kind.contains_key(&eid) {
+                region.last_location.insert(
+                    eid,
+                    EntityLocation {
+                        x: e.row.x,
+                        z: e.row.z,
+                        dimension: e.row.dimension,
+                    },
+                );
+            }
         }
 
         // Enemies: enemy_state for kind, mobile_entity_state for location.
@@ -700,7 +703,6 @@ fn emit_deltas(
         [
             resource_state,
             location_state,
-            growth_state,
             resource_growth_timer,
             mobile_entity_state,
             enemy_state,
@@ -796,17 +798,9 @@ fn emit_deltas(
 
     // Growth timers are keyed by resource entity_id and are insert-only here.
     // Deletes are intentionally omitted: resource deletes clear linked timers.
-    for e in &update.growth_state.inserts {
-        growth_timer_upserts.push(GrowthTimerRow {
-            entity_id: e.row.entity_id,
-            end_timestamp_micros: e.row.end_timestamp.to_micros_since_unix_epoch(),
-        });
-    }
-
     // resource_growth_timer rows arrive from the targeted subscriptions opened
-    // for newly-inserted tagged resources (a parallel path to growth_state;
-    // both feed the relay growth_timer table identically). We expect Time-
-    // variant schedules — Interval schedules are not real growth end-times and
+    // for tagged resources (sync-phase sweep and newly-inserted resources). We
+    // expect Time-variant schedules — Interval schedules are not real growth end-times and
     // are skipped.
     for e in &update.resource_growth_timer.inserts {
         if let upstream_bindings::sdk::ScheduleAt::Time(ts) = &e.row.scheduled_at {
@@ -817,8 +811,7 @@ fn emit_deltas(
         }
     }
 
-    // Newly-inserted resources whose tag is configured for the new growth-timer
-    // path get a targeted resource_growth_timer subscription on the upstream
+    // Newly-inserted resources whose tag is configured for growth timers get a targeted resource_growth_timer subscription on the upstream
     // connection (see upstream::connection::subscribe_growth_timers). The rows
     // that subscription yields flow back through this same function above.
     request_tagged_growth_timers(
@@ -1804,24 +1797,26 @@ fn emit_deltas(
 /// (`(entity_id, resource_id)` pairs) whose `resource_desc` tag matches.
 /// Requests are chunked ([`GROWTH_TIMER_SUB_CHUNK`]) so no single subscription
 /// carries an unbounded query list. Shared by the sync-phase sweep and the
-/// live-phase spawn path.
+/// live-phase spawn path. Returns the number of resources requested.
 fn request_tagged_growth_timers(
     region_id: u8,
     resources: impl Iterator<Item = (u64, i32)>,
     region: &super::join::RegionJoinState,
     sinks: &ProcessorHandle,
-) {
+) -> usize {
     let Some(tags) = &sinks.pipelines.growth_resource_tags else {
-        return;
+        return 0;
     };
     if tags.is_empty() {
-        return;
+        return 0;
     }
+    let mut requested = 0usize;
     let mut batch: Vec<u64> = Vec::new();
     for (entity_id, resource_id) in resources {
         if let Some(tag) = region.resource_desc_tags.get(&resource_id)
             && tags.iter().any(|t| t == tag)
         {
+            requested += 1;
             batch.push(entity_id);
             if batch.len() >= GROWTH_TIMER_SUB_CHUNK {
                 let _ = sinks.growth_sub_tx.send(GrowthTimerSubRequest {
@@ -1837,6 +1832,7 @@ fn request_tagged_growth_timers(
             entity_ids: batch,
         });
     }
+    requested
 }
 
 fn has_progressive_action_state_change(update: &DbUpdate, eid: u64) -> bool {

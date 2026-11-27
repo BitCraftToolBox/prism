@@ -8,7 +8,7 @@
 
 use crate::relay::{
     ClaimInfoRow, ClaimMemberRow, ClaimMetaRow, ClaimSupplyRow, CraftUpdateRow, EnemyRow,
-    GrowthTimerRow, HerdRow, InventoryPartKind, ItemKind, ItemStackRow, PlayerRow, PlayerStateRow,
+    HerdRow, InventoryPartKind, ItemKind, ItemStackRow, PlayerRow, PlayerStateRow,
     PocketRow, RecipeMetaRow, RegionRow, ResourceRow, ShopInfoRow, ShopInventoryRow, ShopKind,
     TradeEventRow, TradeOrderRow,
 };
@@ -41,8 +41,6 @@ pub struct RegionJoinState {
     pub player_username: HashMap<u64, String>,
     /// set of entity_ids currently signed in (sync phase only; cleared by clear_live_caches)
     pub player_signed_in: HashSet<u64>,
-    /// entity_id -> growth end timestamp micros (sync phase only; cleared by clear_live_caches)
-    pub growth_timers: HashMap<u64, i64>,
     /// resource_desc id -> tag. Populated from the `resource_desc` subscription
     /// (GrowthTimers pipeline) and used in the live phase to decide which newly
     /// inserted resources warrant a targeted `resource_growth_timer` sub, so it
@@ -483,21 +481,6 @@ impl RegionJoinState {
             .collect()
     }
 
-    /// Collect all known growth timers for resources currently present in this region.
-    pub fn snapshot_growth_timers(&self, _region_id: u8) -> Vec<GrowthTimerRow> {
-        self.growth_timers
-            .iter()
-            .filter_map(|(&eid, &end_timestamp_micros)| {
-                self.resource_kind
-                    .contains_key(&eid)
-                    .then_some(GrowthTimerRow {
-                        entity_id: eid,
-                        end_timestamp_micros,
-                    })
-            })
-            .collect()
-    }
-
     /// Claim/nickname/owner/kind for a shop, which is either a deployable or a
     /// building. Unknown shops resolve to no claim, name or owner, and
     /// `ShopKind::Unknown`.
@@ -733,7 +716,6 @@ impl RegionJoinState {
         self.herd_kind = HashMap::default();
         self.player_username = HashMap::default();
         self.player_signed_in = HashSet::default();
-        self.growth_timers = HashMap::default();
         self.last_location = HashMap::default();
         self.recipe_map = HashMap::default();
         self.public_craft_ids = HashSet::default();
