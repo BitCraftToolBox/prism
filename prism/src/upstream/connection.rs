@@ -118,7 +118,8 @@ pub async fn run_region(
         let mut expected_applied = pipelines.len();
         let (bounds_tx, bounds_rx) = oneshot::channel::<RegionBounds>();
         let mut bounds_tx = pipelines
-            .contains(&Pipeline::Resources)
+            .iter()
+            .any(|p| matches!(p, Pipeline::Chunks { .. }))
             .then_some(bounds_tx);
         let bounds_rx = bounds_tx.is_some().then_some(bounds_rx);
         let drain = tokio::spawn(async move {

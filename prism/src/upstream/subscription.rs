@@ -67,18 +67,30 @@ fn chunk_index(x: u32, z: u32, dimension: u32) -> u64 {
     (dimension as u64 - 1) * 1_000_000 + z as u64 * 1000 + x as u64 + 1
 }
 
-/// Per-chunk resource queries: the `resource_state` join plus every `location_state` row in the chunk.
-fn resource_chunk_queries(chunk_index: u64) -> Vec<String> {
-    vec![
-        format!(
+/// Per-chunk queries: the `resource_state` and/or `herd_state` joins plus every
+/// `location_state` row in the chunk (shared by both).
+fn chunk_queries(chunk_index: u64, resources: bool, herds: bool) -> Vec<String> {
+    let mut queries = Vec::with_capacity(3);
+    if resources {
+        queries.push(format!(
             "SELECT res.* FROM resource_state res \
              JOIN location_state loc ON res.entity_id = loc.entity_id \
              WHERE loc.chunk_index = {chunk_index};"
-        ),
-        // All locations in the chunk; joined against the resource rows locally
-        // (see `update_join_maps`), as the server-side join is too slow.
-        format!("SELECT * FROM location_state WHERE chunk_index = {chunk_index};"),
-    ]
+        ));
+    }
+    if herds {
+        queries.push(format!(
+            "SELECT hs.* FROM herd_state hs \
+             JOIN location_state loc ON hs.entity_id = loc.entity_id \
+             WHERE loc.chunk_index = {chunk_index};"
+        ));
+    }
+    // All locations in the chunk; joined against the resource/herd rows
+    // locally (see `update_join_maps`), as the server-side join is too slow.
+    queries.push(format!(
+        "SELECT * FROM location_state WHERE chunk_index = {chunk_index};"
+    ));
+    queries
 }
 
 use crate::config::PipelinesConfig;
@@ -86,15 +98,20 @@ use crate::config::PipelinesConfig;
 /// All pipeline kinds. Order is the subscription order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pipeline {
-    /// `resource_state` + `location_state` join. Feeds the relay
-    /// `resource_location` table (dim == 1).
+    /// Chunk-indexed location data, enabled by the `resources` and/or
+    /// `enemies` pipeline flags:
+    /// - `resources`: `resource_state` + `location_state`. Feeds the relay
+    ///   `resource_location` table (dim == 1).
+    /// - `herds`: `herd_state` + `location_state` (herds are static spawners,
+    ///   not mobile). Feeds the relay `herd_location` table (dim == 1).
     ///
     /// Upstream no longer allows one big join, so this pipeline first
     /// subscribes `world_region_state` (to learn the region's chunk bounds),
-    /// then subscribes the join once per overworld chunk index. Chunks are
-    /// subscribed one "row" (fixed chunk X) at a time, all Z in a row in
-    /// parallel. See [`subscribe_all`].
-    Resources,
+    /// then subscribes once per overworld chunk index: the enabled state-table
+    /// joins plus all `location_state` rows of the chunk (joined locally).
+    /// Chunks are subscribed one "row" (fixed chunk X) at a time, all Z in a
+    /// row in parallel. See [`subscribe_all`].
+    Chunks { resources: bool, herds: bool },
     /// `resource_desc` (resource_id → tag map), which drives the targeted
     /// per-resource `resource_growth_timer` subscriptions (see
     /// [`crate::config::PipelinesConfig::growth_resource_tags`]) that feed the
@@ -102,9 +119,9 @@ pub enum Pipeline {
     GrowthTimers,
     /// `enemy_state` + `mobile_entity_state` join. Feeds the relay
     /// `enemy_location` table (dim == 1).
-    /// Also `herd_state` + `location_state` join (herds are static spawners,
-    /// not mobile) plus `enemy_ai_params_desc` (id → enemy_type map). Feeds
-    /// the relay `herd_location` table (dim == 1).
+    /// Also `enemy_ai_params_desc` (id → enemy_type map) for the relay
+    /// `herd_location` table (dim == 1); the herds themselves come from the
+    /// [`Pipeline::Chunks`] subscriptions.
     Enemies,
     /// `player_state` + `mobile_entity_state` join. Feeds the relay
     /// `player_location` table (dim == 1) **and** the history sink
@@ -149,18 +166,12 @@ impl Pipeline {
         match self {
             // Bootstrap only; the per-chunk queries are issued by
             // `subscribe_all` once the bounds are known.
-            Pipeline::Resources => vec!["SELECT * FROM world_region_state;".into()],
+            Pipeline::Chunks { .. } => vec!["SELECT * FROM world_region_state;".into()],
             // resource_id → tag map for targeted resource_growth_timer subs
             Pipeline::GrowthTimers => vec!["SELECT * FROM resource_desc;".into()],
             Pipeline::Enemies => vec![
                 "SELECT * FROM enemy_state;".into(),
                 "SELECT * FROM mobile_entity_state;".into(),
-                "SELECT hs.* FROM herd_state hs \
-                 JOIN location_state loc ON hs.entity_id = loc.entity_id;"
-                    .into(),
-                "SELECT loc.* FROM location_state loc \
-                 JOIN herd_state hs ON loc.entity_id = hs.entity_id;"
-                    .into(),
                 "SELECT * FROM enemy_ai_params_desc;".into(),
             ],
             Pipeline::Players => vec![
@@ -207,8 +218,11 @@ impl Pipeline {
 
 pub fn enabled_pipelines(cfg: &PipelinesConfig) -> Vec<Pipeline> {
     let mut out = Vec::new();
-    if cfg.resources {
-        out.push(Pipeline::Resources);
+    if cfg.resources || cfg.enemies {
+        out.push(Pipeline::Chunks {
+            resources: cfg.resources,
+            herds: cfg.enemies,
+        });
     }
     if cfg.growth_timers {
         out.push(Pipeline::GrowthTimers);
@@ -240,7 +254,7 @@ pub fn enabled_pipelines(cfg: &PipelinesConfig) -> Vec<Pipeline> {
 ///
 /// `bounds_rx` yields the region's [`RegionBounds`] once the connection's
 /// drain task sees the `world_region_state` row; it is required for (and only
-/// used by) the Resources pipeline.
+/// used by) the Chunks pipeline.
 ///
 /// `region` is used only for log messages.
 pub async fn subscribe_all(
@@ -257,19 +271,19 @@ pub async fn subscribe_all(
         );
         subscribe_batch(ctx, vec![pipeline.queries()]).await?;
 
-        if pipeline == Pipeline::Resources {
+        if let Pipeline::Chunks { resources, herds } = pipeline {
             let Some(rx) = bounds_rx.take() else { continue };
             let bounds = match tokio::time::timeout(BOUNDS_TIMEOUT, rx).await {
                 Ok(Ok(b)) => b,
                 _ => {
                     log::error!(
-                        "[{region}] no world_region_state received; cannot subscribe resources"
+                        "[{region}] no world_region_state received; cannot subscribe chunks"
                     );
                     return Err(SdkError::Disconnected);
                 }
             };
             info!(
-                "[{region}] subscribing resources for chunks x {}..{}, z {}..{} ({} chunks)",
+                "[{region}] subscribing chunks x {}..{}, z {}..{} ({} chunks)",
                 bounds.min_x,
                 bounds.max_x,
                 bounds.min_z,
@@ -282,7 +296,7 @@ pub async fn subscribe_all(
                 // One row of chunks in parallel; wait for it before the next.
                 let row_start = std::time::Instant::now();
                 let row = (bounds.min_z..bounds.max_z)
-                    .map(|z| resource_chunk_queries(chunk_index(x, z, OVERWORLD)))
+                    .map(|z| chunk_queries(chunk_index(x, z, OVERWORLD), resources, herds))
                     .collect();
                 subscribe_batch(ctx, row).await?;
                 // Let the server catch up before the next row.
@@ -291,7 +305,7 @@ pub async fn subscribe_all(
                 let row_elapsed = row_start.elapsed();
                 if done % 5 == 0 || done == rows || row_elapsed > Duration::from_secs(5) {
                     info!(
-                        "[{region}] resources: row {done}/{rows} applied (last row {:.1?}, total {:.1?})",
+                        "[{region}] chunks: row {done}/{rows} applied (last row {:.1?}, total {:.1?})",
                         row_elapsed,
                         started.elapsed()
                     );
