@@ -1,4 +1,4 @@
-import {BuildingMapIconDesc, EmpireChunkState, EmpireColorDesc, EmpireEmblemState, EmpireState,} from "../bindings_global/src";
+import {BuildingMapIconDesc, EmpireChunkState, EmpireColorDesc, EmpireEmblemState, EmpireState,} from "../bindings_global/src/types";
 
 export interface TileLocation {
     dimension: number;

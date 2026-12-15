@@ -1,4 +1,4 @@
-import {EmpireState} from "../bindings_global/src";
+import {EmpireState} from "../bindings_global/src/types";
 import {ClaimLocalStateData, ClaimStateData, get_some_location, GlobalData} from "./types";
 import {format_template_args} from "./utils";
 

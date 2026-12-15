@@ -6,7 +6,7 @@ export async function fetch_global_data(config: RuntimeConfig): Promise<GlobalDa
     return new Promise<GlobalData>((resolve, reject) => {
         DbConnectionGlobal.builder()
             .withUri(config.upstream_hostname)
-            .withModuleName(config.upstream_module)
+            .withDatabaseName(config.upstream_module)
             .withToken(config.upstream_token)
             .onConnect((conn) => {
                 conn

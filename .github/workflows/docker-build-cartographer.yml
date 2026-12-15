@@ -6,7 +6,12 @@ on:
       - main
     paths:
       - 'prism-cartographer/**'
-      - 'relay-bindings/src/resource_location_*.rs'
+      # Everything the Dockerfile copies: the workspace manifests and the whole relay-bindings crate.
+      - 'relay-bindings/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/docker-build-cartographer.yml'
 
 jobs:
   build-cartographer:
