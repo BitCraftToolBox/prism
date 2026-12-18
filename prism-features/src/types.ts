@@ -46,7 +46,13 @@ export interface MarketplaceStateData {
 }
 
 export interface WaystoneStateData {
+    building_entity_id: bigint;
     claim_entity_id: bigint;
+}
+
+// Dump of the building_state rows whose building can be teleported to (see prism.toml.template).
+export interface DestinationWaystoneBuildingStateData {
+    entity_id: bigint;
 }
 
 export interface RegionData {
@@ -57,6 +63,7 @@ export interface RegionData {
     regional_bank_state: RegionalBankStateData[];
     marketplace_state: MarketplaceStateData[];
     waystone_state: WaystoneStateData[];
+    destination_waystone_building_state: DestinationWaystoneBuildingStateData[];
     claim_tech_state: ClaimTechStateData[];
 }
 

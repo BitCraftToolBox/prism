@@ -39,6 +39,15 @@ function make_feature(props: Record<string, unknown>, x: number, z: number): unk
     };
 }
 
+// Claims with a waystone that can be teleported to. Departure Waystones are one-way, so they are
+// left out of the building dump and do not count.
+function make_destination_waystone_claim_ids(data: RegionData): Set<bigint> {
+    const destinations = new Set(data.destination_waystone_building_state.map((row) => row.entity_id));
+    return new Set(
+        data.waystone_state.filter((row) => destinations.has(row.building_entity_id)).map((row) => row.claim_entity_id),
+    );
+}
+
 export function make_claim_extras(data: RegionData, global_data: GlobalData): ClaimExtras {
     const game_icons = new Map<number, {title: string; fontIcon: string}>();
     for (const row of global_data.building_map_icon_desc) {
@@ -51,7 +60,7 @@ export function make_claim_extras(data: RegionData, global_data: GlobalData): Cl
         regional_bank_claim_ids: new Set(data.regional_bank_state.map((row) => row.claim_entity_id)),
         bank_claim_ids: new Set(data.bank_state.map((row) => row.claim_entity_id)),
         market_claim_ids: new Set(data.marketplace_state.map((row) => row.claim_entity_id)),
-        waystone_claim_ids: new Set(data.waystone_state.map((row) => row.claim_entity_id)),
+        waystone_claim_ids: make_destination_waystone_claim_ids(data),
         claim_tech_map: new Map(data.claim_tech_state.map((row) => [row.entity_id, row])),
     };
 }

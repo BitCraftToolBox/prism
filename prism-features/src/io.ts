@@ -9,6 +9,7 @@ import {
     RegionalBankStateData,
     RegionData,
     WaystoneStateData,
+    DestinationWaystoneBuildingStateData,
     WorldRegionNameStateData,
 } from "./types";
 
@@ -60,6 +61,7 @@ export function load_region_data(input_dir: string): RegionData {
         regional_bank_state: [],
         marketplace_state: [],
         waystone_state: [],
+        destination_waystone_building_state: [],
         claim_tech_state: [],
     };
 
@@ -71,6 +73,10 @@ export function load_region_data(input_dir: string): RegionData {
         const regional_bank_state = read_json_file<RegionalBankStateData[]>(path.join(region_dir, "regional_bank_state.json"), []);
         const marketplace_state = read_json_file<MarketplaceStateData[]>(path.join(region_dir, "marketplace_state.json"), []);
         const waystone_state = read_json_file<WaystoneStateData[]>(path.join(region_dir, "waystone_state.json"), []);
+        const destination_waystone_building_state = read_json_file<DestinationWaystoneBuildingStateData[]>(
+            path.join(region_dir, "destination_waystone_building_state.json"),
+            [],
+        );
 
         const region_name_state = read_json_file<WorldRegionNameStateData[]>(
             path.join(region_dir, "world_region_name_state.json"),
@@ -92,6 +98,7 @@ export function load_region_data(input_dir: string): RegionData {
         combined.regional_bank_state.push(...regional_bank_state);
         combined.marketplace_state.push(...marketplace_state);
         combined.waystone_state.push(...waystone_state);
+        combined.destination_waystone_building_state.push(...destination_waystone_building_state);
     }
 
     return combined;
